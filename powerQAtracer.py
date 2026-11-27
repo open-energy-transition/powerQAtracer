@@ -7,6 +7,8 @@ Supported issues:
   different-voltages  own Overpass check: power lines with different voltages sharing a node.
                       Osmose's class 3 issues carry no voltages and Osmose skips many cases,
                       so this one reports every such node, labelled but unfiltered.
+  missing-circuits    own Overpass check: power lines and cables without a circuits or
+                      cables tag. Supports --country (ISO 3166-1 code or English name).
 
 The output is a GeoJSON FeatureCollection that can be opened in JOSM.
 
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sqlite3
 import sys
@@ -84,7 +87,15 @@ ISSUE_TYPES = {
     "different-voltages": IssueType(
         3, "Connection between different voltages", "different_voltages", False, "overpass"
     ),
+    "missing-circuits": IssueType(
+        0, "Power line without circuits or cables tag", "missing_circuits", True, "overpass"
+    ),
 }
+
+# Tags that describe how many circuits/cables a line carries.
+CIRCUIT_TAGS = ("circuits", "cables")
+MISSING_CIRCUITS_PROPS = ("name", "ref", "operator", "frequency", "wires", "line", "location")
+JOSM_LOAD_OBJECT_URL = "http://127.0.0.1:8111/load_object"
 
 # Ranking of junction kinds: a voltage that just stops is the likeliest error.
 JUNCTION_KINDS = {
@@ -215,7 +226,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Only export issues in these Osmose countries, comma-separated. A prefix "
-            "matches all subregions: germany matches germany_bayern, germany_hessen, ..."
+            "matches all subregions: germany matches germany_bayern, germany_hessen, ... "
+            "For missing-circuits: ISO 3166-1 codes or English country names (PK, pakistan)."
         ),
     )
     p.add_argument(
@@ -671,12 +683,15 @@ def expected_metadata(args: argparse.Namespace) -> dict[str, str]:
         "min_tile_deg": format(args.min_tile_deg, ".12g"),
     }
     if issue_type.source == "overpass":
-        return {
+        meta = {
             **common,
             "source": "overpass",
             "check": args.issue,
             "prefilter_v": str(prefilter_voltage_v(args.min_voltage_kv)),
         }
+        if args.issue == "missing-circuits":
+            meta["countries"] = ",".join(parse_region(args).countries)
+        return meta
     return {
         **common,
         "item": str(ITEM),
@@ -964,22 +979,21 @@ def fetch_junctions(
     return junctions
 
 
-def process_junction_tile(
+def process_overpass_tile(
     conn: sqlite3.Connection,
-    session: requests.Session,
-    limiter: RateLimiter,
     bbox: BBox,
+    fetch: Any,
     *,
     min_tile_deg: float,
     depth: int = 0,
-    **fetch_args: Any,
 ) -> None:
+    """Store fetch(bbox) -> [(key, record)] for a tile, subdividing when Overpass gives up."""
     status = get_tile_status(conn, bbox)
     if status == "done":
         return
     if status != "split":
         try:
-            junctions = fetch_junctions(session, limiter, bbox, **fetch_args)
+            records = fetch(bbox)
         except TileTooLarge as exc:
             if (bbox[2] - bbox[0]) / 2.0 < min_tile_deg or (bbox[3] - bbox[1]) / 2.0 < min_tile_deg:
                 raise RuntimeError(
@@ -993,16 +1007,174 @@ def process_junction_tile(
                 conn.executemany(
                     "INSERT OR REPLACE INTO issues(key, feature_json) VALUES (?, ?)",
                     [
-                        (f"N/{j['node']['id']}", json.dumps(j, ensure_ascii=False, separators=(",", ":")))
-                        for j in junctions
+                        (key, json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+                        for key, record in records
                     ],
                 )
                 upsert_tile(conn, bbox, "done")
             return
     for child in split_bbox(bbox):
-        process_junction_tile(
-            conn, session, limiter, child, min_tile_deg=min_tile_deg, depth=depth + 1, **fetch_args
+        process_overpass_tile(conn, child, fetch, min_tile_deg=min_tile_deg, depth=depth + 1)
+
+
+def resolve_country_areas(
+    session: requests.Session,
+    limiter: RateLimiter,
+    countries: tuple[str, ...],
+    **common: Any,
+) -> tuple[list[int], BBox]:
+    """Look up national boundaries by ISO 3166-1 code or English name: Overpass area ids + bbox."""
+    area_ids: list[int] = []
+    west, south, east, north = 180.0, 90.0, -180.0, -90.0
+    for country in countries:
+        if re.fullmatch(r"[a-z]{2}", country):
+            selector = f'["ISO3166-1"="{country.upper()}"]'
+        else:
+            name = re.escape(country.replace("_", " "))
+            selector = f'["name:en"~"^{name}$",i]'
+        rels = overpass_query(
+            session,
+            limiter,
+            f'[out:json][timeout:60];rel["boundary"="administrative"]["admin_level"="2"]{selector};'
+            "out tags bb;",
+            description=f"Overpass boundary of {country}",
+            **common,
         )
+        if len(rels) != 1:
+            names = ", ".join((r.get("tags") or {}).get("name:en", str(r.get("id"))) for r in rels)
+            raise SystemExit(
+                f"--country {country!r} matched {len(rels)} national boundaries"
+                + (f" ({names})" if names else "")
+                + "; use the ISO 3166-1 alpha-2 code instead."
+            )
+        rel = rels[0]
+        bounds = rel["bounds"]
+        print(
+            f"Country {country}: {(rel.get('tags') or {}).get('name:en', '?')} (relation {rel['id']})",
+            file=sys.stderr,
+        )
+        area_ids.append(3600000000 + rel["id"])
+        west, south = min(west, bounds["minlon"]), min(south, bounds["minlat"])
+        east, north = max(east, bounds["maxlon"]), max(north, bounds["maxlat"])
+    return area_ids, (west, south, east, north)
+
+
+def fetch_missing_circuits(
+    session: requests.Session,
+    limiter: RateLimiter,
+    bbox: BBox,
+    *,
+    prefilter_v: int,
+    area_ids: list[int],
+    overpass_url: str,
+    timeout: float,
+    max_attempts: int,
+    retry_base_delay: float,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return power lines/cables in bbox (and the country areas) lacking a circuits or cables tag."""
+    west, south, east, north = bbox
+    digits = len(str(prefilter_v))
+    area_def = "".join(f"area({a});" for a in area_ids)
+    area_filter = "(area.c)" if area_ids else ""
+    hv = f'way[power~"^(line|cable)$"][voltage~"[0-9]{{{digits}}}"]{area_filter}'
+    ways = overpass_query(
+        session,
+        limiter,
+        f"[out:json][timeout:{int(timeout)}][bbox:{south},{west},{north},{east}];"
+        + (f"({area_def})->.c;" if area_ids else "")
+        + "("
+        + "".join(f'{hv}[!"{tag}"];' for tag in CIRCUIT_TAGS)
+        + ");out tags geom;",
+        description=f"Overpass lines without circuits/cables in bbox={bbox}",
+        overpass_url=overpass_url,
+        timeout=timeout,
+        max_attempts=max_attempts,
+        retry_base_delay=retry_base_delay,
+    )
+    return [
+        (
+            f"W/{w['id']}",
+            {
+                "id": w["id"],
+                "tags": w.get("tags") or {},
+                "coordinates": [[pt["lon"], pt["lat"]] for pt in w.get("geometry") or [] if pt],
+            },
+        )
+        for w in ways
+        if w.get("type") == "way"
+    ]
+
+
+def line_length_km(coords: list[list[float]]) -> float:
+    total = 0.0
+    for (lon1, lat1), (lon2, lat2) in zip(coords, coords[1:]):
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(
+            math.radians(lon2 - lon1) / 2
+        ) ** 2
+        total += 2 * 6371.0088 * math.asin(math.sqrt(min(1.0, a)))
+    return total
+
+
+def missing_circuits_feature(way: dict[str, Any]) -> dict[str, Any] | None:
+    """Turn a stored way into an output feature, or None if it is not a reportable line."""
+    tags = way["tags"]
+    missing = [tag for tag in CIRCUIT_TAGS if not str(tags.get(tag) or "").strip()]
+    if not missing or tags.get("line") in INTERNAL_LINE_VALUES or len(way["coordinates"]) < 2:
+        return None
+    voltages = sorted({int(round(v)) for v in voltage_values_from_tag(tags.get("voltage")) if v > 0})
+    ref = f"W/{way['id']}"
+    props: dict[str, Any] = {
+        "issue_id": f"missing_circuits/{ref}",
+        "issue": "Power line without circuits or cables tag",
+        "missing_tags": ";".join(missing),
+        "power": tags.get("power"),
+        "voltage": tags.get("voltage"),
+        "max_voltage_v": max(voltages) if voltages else None,
+        "max_voltage_kv": round(max(voltages) / 1000.0, 3) if voltages else None,
+        "voltages_v": ";".join(map(str, voltages)),
+        "circuits": tags.get("circuits"),
+        "cables": tags.get("cables"),
+        "length_km": round(line_length_km(way["coordinates"]), 3),
+        "osm_elements": ref,
+        "osm_url": f"https://www.openstreetmap.org/way/{way['id']}",
+        "josm_url": f"{JOSM_LOAD_OBJECT_URL}?objects=w{way['id']}",
+        "country": None,
+        "osm_verified": True,
+    }
+    for key in MISSING_CIRCUITS_PROPS:
+        props[key] = tags.get(key)
+    return {
+        "type": "Feature",
+        "geometry": {"type": "LineString", "coordinates": way["coordinates"]},
+        "properties": props,
+    }
+
+
+def select_missing_circuits(
+    conn: sqlite3.Connection,
+    threshold_v: float,
+    region: Region,
+) -> tuple[list[dict[str, Any]], Counter[str]]:
+    stats: Counter[str] = Counter()
+    features = []
+    for (way_json,) in conn.execute("SELECT feature_json FROM issues ORDER BY key"):
+        stats["total"] += 1
+        feature = missing_circuits_feature(json.loads(way_json))
+        if feature is None:
+            stats["not_reportable"] += 1
+            continue
+        coords = feature["geometry"]["coordinates"]
+        if region.bbox and not any(region.contains((lon, lat), None) for lon, lat in coords):
+            stats["outside_region"] += 1
+            continue
+        if (feature["properties"]["max_voltage_v"] or 0) < threshold_v:
+            stats["below_threshold"] += 1
+            continue
+        stats["kept"] += 1
+        stats[f"missing:{feature['properties']['missing_tags']}"] += 1
+        features.append(feature)
+    return features, stats
 
 
 def junction_feature(junction: dict[str, Any]) -> dict[str, Any] | None:
@@ -1222,6 +1394,7 @@ def rank_features(features: list[dict[str, Any]]) -> None:
             JUNCTION_KIND_ORDER.get(props.get("kind"), 0),
             -(props.get("max_voltage_v") or 0),
             -(props.get("voltage_gap_kv") or 0),
+            -(props.get("length_km") or 0),
             props.get("country") or "",
             props.get("osmose_uuid") or props.get("issue_id") or "",
         )
@@ -1331,7 +1504,8 @@ def write_geojson(
 ) -> None:
     collection = {
         "type": "FeatureCollection",
-        "name": f"Osmose {issue_type.title} >= {min_voltage_kv:g} kV{name_suffix}",
+        "name": f"{'Osmose ' if issue_type.source == 'osmose' else ''}{issue_type.title} "
+        f">= {min_voltage_kv:g} kV{name_suffix}",
         "features": features,
     }
     temp = output.with_suffix(output.suffix + ".tmp")
@@ -1388,7 +1562,8 @@ def main() -> int:
 
     issue_type = ISSUE_TYPES[args.issue]
     is_overpass = issue_type.source == "overpass"
-    if is_overpass and region.countries:
+    is_circuits = args.issue == "missing-circuits"
+    if args.issue == "different-voltages" and region.countries:
         raise SystemExit("--country needs Osmose country data; use --bbox for different-voltages")
     threshold_v = args.min_voltage_kv * 1000.0
     prefilter_v = prefilter_voltage_v(args.min_voltage_kv)
@@ -1400,6 +1575,9 @@ def main() -> int:
     )
     # The Overpass preselection depends on the threshold's order of magnitude, so it is in the name.
     state_stem = issue_type.file_stem + (f"_{prefilter_v / 1000:g}kv" if is_overpass else "")
+    if is_circuits:
+        # The country filter is applied by Overpass, so each country set needs its own state.
+        state_stem += "".join(f"_{c}" for c in region.countries)
     state_path = (
         Path(args.state)
         if args.state
@@ -1428,7 +1606,34 @@ def main() -> int:
     )
     limiter = RateLimiter(args.request_delay)
 
-    tiles = [t for t in world_tiles(args.tile_deg) if region.intersects_tile(t)]
+    overpass_common = dict(
+        overpass_url=args.overpass_url,
+        timeout=args.timeout,
+        max_attempts=args.max_attempts,
+        retry_base_delay=args.retry_base_delay,
+    )
+    tile_region = region
+    area_ids: list[int] = []
+    if is_circuits and region.countries:
+        area_ids, country_bbox = resolve_country_areas(
+            session, limiter, region.countries, **overpass_common
+        )
+        if region.bbox and not Region(region.bbox).intersects_tile(country_bbox):
+            raise SystemExit("--bbox does not overlap the --country boundaries")
+        tile_region = Region(region.bbox or country_bbox)
+        if region.bbox:  # tile only the overlap of --bbox and the countries
+            tile_region = Region(
+                (
+                    max(region.bbox[0], country_bbox[0]),
+                    max(region.bbox[1], country_bbox[1]),
+                    min(region.bbox[2], country_bbox[2]),
+                    min(region.bbox[3], country_bbox[3]),
+                )
+            )
+    # Overpass checks filter countries server-side; their features carry no Osmose country.
+    select_region = Region(region.bbox) if is_overpass else region
+
+    tiles = [t for t in world_tiles(args.tile_deg) if tile_region.intersects_tile(t)]
     total_unique, done_tiles, split_tiles = state_counts(conn)
     if resumed:
         created_at = conn.execute("SELECT value FROM metadata WHERE key='created_at'").fetchone()[0]
@@ -1438,7 +1643,14 @@ def main() -> int:
             "Use --reset-state to download fresh data.",
             file=sys.stderr,
         )
-    if is_overpass:
+    if is_circuits:
+        print(
+            f"Querying Overpass for power lines >= {prefilter_v / 1000:g} kV without "
+            f"{' or '.join(CIRCUIT_TAGS)} tags using {len(tiles)} initial tiles. "
+            f"Minimum request interval: {args.request_delay:g}s.",
+            file=sys.stderr,
+        )
+    elif is_overpass:
         print(
             f"Querying Overpass for power lines >= {prefilter_v / 1000:g} kV and their junctions "
             f"using {len(tiles)} initial tiles. Minimum request interval: {args.request_delay:g}s.",
@@ -1457,19 +1669,19 @@ def main() -> int:
             if idx == 1 or idx % 25 == 0 or idx == len(tiles):
                 suffix = f" [{status}]" if status else ""
                 print(f"Tile {idx}/{len(tiles)}: {bbox}{suffix}", file=sys.stderr)
-            if is_overpass:
-                process_junction_tile(
-                    conn,
-                    session,
-                    limiter,
-                    bbox,
-                    min_tile_deg=args.min_tile_deg,
-                    prefilter_v=prefilter_v,
-                    overpass_url=args.overpass_url,
-                    timeout=args.timeout,
-                    max_attempts=args.max_attempts,
-                    retry_base_delay=args.retry_base_delay,
+            if is_circuits:
+                fetch = lambda b: fetch_missing_circuits(
+                    session, limiter, b, prefilter_v=prefilter_v, area_ids=area_ids, **overpass_common
                 )
+            elif is_overpass:
+                fetch = lambda b: [
+                    (f"N/{j['node']['id']}", j)
+                    for j in fetch_junctions(
+                        session, limiter, b, prefilter_v=prefilter_v, **overpass_common
+                    )
+                ]
+            if is_overpass:
+                process_overpass_tile(conn, bbox, fetch, min_tile_deg=args.min_tile_deg)
                 continue
             process_tile(
                 conn,
@@ -1502,8 +1714,10 @@ def main() -> int:
         conn.close()
         raise
 
-    if is_overpass:
-        features, stats = select_junctions(conn, threshold_v, region)
+    if is_circuits:
+        features, stats = select_missing_circuits(conn, threshold_v, select_region)
+    elif is_overpass:
+        features, stats = select_junctions(conn, threshold_v, select_region)
     else:
         features, stats = collect_osmose_features(
             conn, session, args, issue_type, threshold_v, region
@@ -1512,7 +1726,7 @@ def main() -> int:
     resolved: list[dict[str, Any]] = []
     resolved_path = output.with_name(f"{output.stem}_resolved.geojson")
     if compare_path:
-        resolved = compare_with_previous(features, compare_path, region)
+        resolved = compare_with_previous(features, compare_path, select_region)
     write_geojson(output, features, issue_type, args.min_voltage_kv)
     if compare_path:
         write_geojson(resolved_path, resolved, issue_type, args.min_voltage_kv, " (resolved)")
@@ -1520,7 +1734,18 @@ def main() -> int:
         write_maproulette(Path(args.maproulette), features)
     conn.close()
 
-    if is_overpass:
+    if is_circuits:
+        print(
+            f"Done. {stats['total']} power lines without {' or '.join(CIRCUIT_TAGS)} stored; "
+            f"{stats['kept']} kept at >= {args.min_voltage_kv:g} kV "
+            f"(below threshold: {stats['below_threshold']}, "
+            f"busbars/bays or no geometry: {stats['not_reportable']}).",
+            file=sys.stderr,
+        )
+        for name, count in sorted(stats.items()):
+            if name.startswith("missing:"):
+                print(f"  missing {name.split(':', 1)[1]}: {count}", file=sys.stderr)
+    elif is_overpass:
         print(
             f"Done. {stats['total']} junctions with differing voltages stored; "
             f"{stats['kept']} kept at >= {args.min_voltage_kv:g} kV "

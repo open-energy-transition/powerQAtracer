@@ -15,6 +15,9 @@ pip install -r requirements.txt
 
 # Lines with different voltages that share a node (own check on live OSM data, see below)
 ./powerQAtracer.py --issue different-voltages --bbox 5.8,47.2,15.1,55.1
+
+# Power lines without circuits or cables tag in one country, ≥ 200 kV (see below)
+./powerQAtracer.py --issue missing-circuits --country PK --min-voltage-kv 200
 ```
 
 Output: `osmose_<issue>_<kV>kv_and_above.geojson`. Downloads are cached in a `.state.sqlite` file, so interrupted runs resume and other thresholds re-filter without re-downloading (`--reset-state` fetches fresh data). See `./powerQAtracer.py --help` for all options.
@@ -27,6 +30,16 @@ Osmose's "Connection between different voltages" issues contain no voltages and 
 - `line_voltages`, `unmatched_voltages_v`, and the node's `power`, `line_management`, `transformer` and `location:transition` tags.
 
 The output is `powerQAtracer_different_voltages_<kV>kv_and_above.geojson`. `--country` is not available for this check; use `--bbox`. It is slow on the public Overpass server (a 1°×1° tile in Germany took 1–2 minutes), so start with a region.
+
+## Missing circuits or cables
+
+`--issue missing-circuits` queries Overpass for every `power=line` or `power=cable` way that has no `circuits` or no `cables` tag. Busbars and bays are skipped. Each way is written as a LineString with these properties:
+
+- `missing_tags`: `circuits`, `cables` or `circuits;cables`.
+- `voltage`, `circuits`, `cables`, `wires`, `name`, `ref`, `operator`, `frequency` and `length_km`.
+- `osm_url`, and a `josm_url` that loads only that way into JOSM.
+
+`--country` takes ISO 3166-1 alpha-2 codes or English country names (`PK`, `pakistan`, `de,at`). Overpass clips the results to the national boundary, so lines that cross a border are included. The output is `powerQAtracer_missing_circuits_<kV>kv_and_above_<country>.geojson`. Ways are sorted by voltage, then by length.
 
 ## Working through the issues
 
